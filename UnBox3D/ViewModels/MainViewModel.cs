@@ -1,19 +1,23 @@
-﻿using CommunityToolkit.Mvvm.ComponentModel;
+﻿using Assimp.Configs;
+using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using System.Collections.ObjectModel;
-using UnBox3D.Models;
-using UnBox3D.Utils;
-using UnBox3D.Rendering;
-using System.Diagnostics;
-using System.IO;
-using System.Windows;
-using UnBox3D.Views;
-using UnBox3D.Controls;
-using UnBox3D.Rendering.OpenGL;
-using UnBox3D.Commands;
 using OpenTK.Mathematics;
 using PdfSharpCore.Pdf;
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.IO;
+using System.Security.Cryptography;
+using System.Windows;
+using UnBox3D.Commands;
+using UnBox3D.Controls;
+using UnBox3D.Models;
+using UnBox3D.Rendering;
+using UnBox3D.Rendering.OpenGL;
+using UnBox3D.Utils;
+using UnBox3D.Views;
 
+using System.Linq;
+using System.Threading;
 namespace UnBox3D.ViewModels
 {
     public partial class MainViewModel : ObservableObject
@@ -33,7 +37,11 @@ namespace UnBox3D.ViewModels
         private readonly ModelExporter _modelExporter;
         private readonly ICommandHistory _commandHistory;
         private string _importedFilePath; // Global filepath that should be referenced when simplifying
-        private List<IAppMesh> _latestImportedModel; // This is so we can keep track of the original model when playing around with small mesh thresholds.
+        private List<IAppMesh> _latestImportedModel; 
+        private IAppMesh _lastSelectedMesh;
+        private Vector3 _normalColor;
+        private Vector3 _highlightColor;
+// This is so we can keep track of the original model when playing around with small mesh thresholds.
 
         [ObservableProperty]
         private IAppMesh selectedMesh;
@@ -77,6 +85,8 @@ namespace UnBox3D.ViewModels
             _glControlHost = glControlHost;
             _camera = camera;
             _commandHistory = commandHistory;
+            // setup selection highlight colors
+            LoadColors();
         }
 
         #endregion
@@ -131,6 +141,7 @@ namespace UnBox3D.ViewModels
             }
 
             string destinationPath = _fileSystem.CombinePaths(importDirectory, Path.GetFileName(filePath));
+            
             try
             {
                 File.Copy(filePath, destinationPath, overwrite: true);
@@ -143,6 +154,84 @@ namespace UnBox3D.ViewModels
 
             return destinationPath;
         }
+
+        public void ImportModelFromPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                throw new FileNotFoundException("Model file not found.", path);
+
+            var importedMeshes = TryImportWithShadowCopy(path);
+
+            _latestImportedModel = importedMeshes;
+
+            foreach (var mesh in importedMeshes)
+            {
+                _sceneManager.AddMesh(mesh);
+                Meshes.Add(new MeshSummary(mesh));
+            }
+
+            _importedFilePath = path;
+
+            if (_modelImporter.WasScaled)
+            {
+                var exportPath = _modelExporter.ExportToObj(_sceneManager.GetMeshes().ToList());
+                if (!string.IsNullOrEmpty(exportPath))
+                    _importedFilePath = exportPath;
+            }
+        }
+
+        private List<IAppMesh> TryImportWithShadowCopy(string sourcePath)
+        {
+            try
+            {
+                return _modelImporter.ImportModel(sourcePath);
+            }
+            catch (IOException ioEx) when (IsSharingViolation(ioEx))
+            {
+                var tempDir = Path.Combine(Path.GetTempPath(), "UnBox3D", "ShadowCopies");
+                Directory.CreateDirectory(tempDir);
+                var tempPath = Path.Combine(
+                    tempDir, $"{Path.GetFileNameWithoutExtension(sourcePath)}_{Guid.NewGuid():N}{Path.GetExtension(sourcePath)}");
+
+                SafeCopyWithRetry(sourcePath, tempPath, attempts: 10, delayMs: 80);
+                try
+                {
+                    return _modelImporter.ImportModel(tempPath);
+                }
+                finally
+                {
+                    try { File.Delete(tempPath); } catch { /* best-effort cleanup */ }
+                }
+            }
+        }
+
+        private static bool IsSharingViolation(IOException ex) =>
+            (ex.HResult & 0xFFFF) == 32           // ERROR_SHARING_VIOLATION
+         || (ex.HResult & 0xFFFF) == 33           // ERROR_LOCK_VIOLATION
+         || ex.Message.IndexOf("being used by another process", StringComparison.OrdinalIgnoreCase) >= 0;
+
+        private static void SafeCopyWithRetry(string src, string dst, int attempts, int delayMs)
+        {
+            for (int i = 0; i < attempts; i++)
+            {
+                try
+                {
+                    using var s = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    using var d = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.Read);
+                    s.CopyTo(d);
+                    return;
+                }
+                catch (IOException) when (i < attempts - 1)
+                {
+                    Thread.Sleep(delayMs * (i + 1));
+                }
+            }
+
+            using var sFinal = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var dFinal = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.Read);
+            sFinal.CopyTo(dFinal);
+        }
+
 
         #endregion
 
@@ -510,25 +599,20 @@ namespace UnBox3D.ViewModels
         [RelayCommand]
         private void DeleteMesh(IAppMesh mesh)
         {
-            if (mesh == null)
-                return;
+            if (mesh == null) return;
 
             _sceneManager.DeleteMesh(mesh);
 
-            // Dispose of the mesh's unmanaged resources
-            if (mesh is IDisposable disposableMesh)
-            {
-                disposableMesh.Dispose();
-            }
+            _latestImportedModel?.Remove(mesh);
 
-            // Remove the corresponding MeshSummary from the UI-bound collection.
-            // Assuming Meshes is an ObservableCollection<MeshSummary>
+            if (mesh is IDisposable disposableMesh)
+                disposableMesh.Dispose();
+
             var summaryToRemove = Meshes.FirstOrDefault(ms => ms.SourceMesh == mesh);
             if (summaryToRemove != null)
-            {
                 Meshes.Remove(summaryToRemove);
-            }
         }
+
 
         [RelayCommand]
         private async Task ExportModel()
@@ -608,32 +692,104 @@ namespace UnBox3D.ViewModels
             float radius = Math.Max(Math.Min(meshDimensions.X, meshDimensions.Z), meshDimensions.Y) / 2;
             float height = isXAligned ? meshDimensions.X : meshDimensions.Z;
 
-            AppMesh cylinder = GeometryGenerator.CreateRotatedCylinder(center, radius, height, 32, Vector3.UnitX);
-
-            var summaryToRemove = Meshes.FirstOrDefault(ms => ms.SourceMesh == mesh);
-            if (summaryToRemove != null)
+            // the name displayed in the hierarchy is subject to change depending on what kind of mesh it is
+            string name;
+            // if the name already has '(Simplified)' attached to it, then it has been replaced before and this new replacement shouldn't affect its name (because it's been simplified either way)
+            if (mesh.Name.Contains("(Simplified)"))
             {
-                Meshes.Remove(summaryToRemove);
+                name = mesh.Name;
             }
+            // if it does not, then it must be the first time it is being simplified, therefore, the keyword 'simplified' needs to be added to show in the hiearchy that this mesh is unique
+            else
+            {
+                name = mesh.Name + " (Simplified)";
+            }
+
+            AppMesh cylinder = GeometryGenerator.CreateRotatedCylinder(center, radius, height, 32, Vector3.UnitX, name);
+
+            //var summaryToRemove = Meshes.FirstOrDefault(ms => ms.SourceMesh == mesh);
+            //if (summaryToRemove != null)
+            //{
+            //    Meshes.Remove(summaryToRemove);
+            //}
 
             _sceneManager.ReplaceMesh(mesh, cylinder);
 
-            Meshes.Add(new MeshSummary(cylinder));
+            DeleteMesh(mesh);
 
-            //await ShowWpfMessageBoxAsync("Replaced Mesh!", "Replace", MessageBoxButton.OK, MessageBoxImage.Information);
+            Meshes.Add(new MeshSummary(cylinder));
         }
 
         // If you want to implement replace with cylinder by clicking
         [RelayCommand]
-        private async void ReplaceWithCylinderClick()
-        {
-            var command = new SetReplaceStateCommand(_glControlHost, _mouseController, _sceneManager, new RayCaster(_glControlHost, _camera), _camera, _commandHistory);
+        private async void ReplaceWithCylinderClick(){
+            var command = new SetReplaceStateCommand(_glControlHost, _mouseController, _sceneManager, new RayCaster(_glControlHost, _camera), _camera, _commandHistory, "Cylinder");
             command.Execute();
             await ShowWpfMessageBoxAsync("Replaced!", "Replace", MessageBoxButton.OK, MessageBoxImage.Information);
-        }
+        
+}
 
+
+        
 
         [RelayCommand]
+        private async void ReplaceWithCubeOption(IAppMesh mesh)
+        {
+            Vector3 center = _sceneManager.GetMeshCenter(mesh.GetG4Mesh());
+
+            // instead of using GetMeshDimensions(), which gets the largest dimensions of the mesh, GetSmallestMeshDimesions is utilized to get the smallest dimensions
+            // this is done to limit the size of the replacement cube, which before made it too big
+            Vector3 meshDimensions = _sceneManager.GetSmallestMeshDimensions(mesh.GetG4Mesh());
+
+            // the name displayed in the hierarchy is subject to change depending on what kind of mesh it is
+            string name;
+            // if the name already has '(Simplified)' attached to it, then it has been replaced before and this new replacement shouldn't affect its name (because it's been simplified either way)
+            if (mesh.Name.Contains("(Simplified)"))
+            {
+                name = mesh.Name;
+            }
+            // if it does not, then it must be the first time it is being simplified, therefore, the keyword 'simplified' needs to be added to show in the hiearchy that this mesh is unique
+            else
+            {
+                name = mesh.Name + " (Simplified)";
+            }
+
+            AppMesh cube = GeometryGenerator.CreateBox(
+                            center,
+                            meshDimensions.X,
+                            meshDimensions.Y,
+                            meshDimensions.Z,
+                            name
+                        );
+
+            //var summaryToRemove = Meshes.FirstOrDefault(ms => ms.SourceMesh == mesh);
+            //if (summaryToRemove != null)
+            //{
+            //    Meshes.Remove(summaryToRemove);
+            //}
+
+            DeleteMesh(mesh);
+
+            _sceneManager.ReplaceMesh(mesh, cube);
+
+            Meshes.Add(new MeshSummary(cube));
+        }
+
+        [RelayCommand]
+private async void ReplaceWithCubeClick()
+{
+    if (SelectedMesh != null)
+    {
+        ReplaceWithCubeOption(SelectedMesh);
+        await ShowWpfMessageBoxAsync("Replaced!", "Replace", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+    else
+    {
+        await ShowWpfMessageBoxAsync("Select a mesh first.", "Replace", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+}
+    
+[RelayCommand]
         private async Task SimplifyQEC(IAppMesh mesh)
         {
             await RunPythonSimplificationSingle(mesh, "quadric_edge_collapse");
@@ -889,7 +1045,53 @@ namespace UnBox3D.ViewModels
             }
             return null;
         }
-        #endregion
+        
+        // Selection highlighting: called when SelectedMesh changes via ObservableProperty partial
+        partial void OnSelectedMeshChanged(IAppMesh value)
+        {
+            if (_lastSelectedMesh != null) _lastSelectedMesh.SetColor(_normalColor);
+            if (value != null) value.SetColor(_highlightColor);
+            _lastSelectedMesh = value;
+            _glControlHost.Render();
+        }
+
+        private void LoadColors()
+        {
+            var rs = new RenderingSettings();
+
+            _normalColor = ReadColorOrDefault(
+                sectionKey: rs.GetKey(),
+                settingName: RenderingSettings.MeshColor,
+                fallback: Colors.Red,
+                labelForLogs: "Mesh color"
+            );
+
+            _highlightColor = ReadColorOrDefault(
+                sectionKey: rs.GetKey(),
+                settingName: RenderingSettings.MeshHighlightColor,
+                fallback: Colors.Blue,
+                labelForLogs: "Mesh highlight color"
+            );
+        }
+
+        private Vector3 ReadColorOrDefault(string sectionKey, string settingName, Vector3 fallback, string labelForLogs)
+        {
+            string? raw = _settingsManager.GetSetting<string>(sectionKey, settingName);
+            if (TryParseColor(raw, out var parsedColor)) return parsedColor;
+            if (!string.IsNullOrWhiteSpace(raw)) Debug.WriteLine($"Warning: {labelForLogs} '{raw}' not recognized. Using fallback.");
+            return fallback;
+        }
+
+        private static bool TryParseColor(string? raw, out Vector3 color)
+        {
+            color = default;
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            string key = raw.Trim().ToLowerInvariant().Replace(" ", "");
+            if (Colors.colorMap.TryGetValue(key, out color)) return true;
+            return false;
+        }
+
+#endregion
 
         [RelayCommand]
         private void Exit()
